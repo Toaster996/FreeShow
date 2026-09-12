@@ -17,6 +17,28 @@ function getOutputBuffer(requiredSize: number, outputBuffer?: Buffer): Buffer {
     return Buffer.allocUnsafe(requiredSize)
 }
 
+// v210 rows are padded to blocks of 48 pixels / 128 bytes, matching the DeckLink SDK stride
+// (((width + 47) / 48) * 128). Writing unpadded rows shears the picture and makes macadam
+// reject the frame as too small.
+export function v210RowBytes(width: number): number {
+    return Math.ceil(width / 48) * 128
+}
+
+export function v210PaddedWidth(width: number): number {
+    return Math.ceil(width / 48) * 48
+}
+
+// r210 / R10b / R10l rows are padded to blocks of 64 pixels / 256 bytes, matching the
+// DeckLink SDK stride (((width + 63) / 64) * 256). Only affects widths that are not a
+// multiple of 64, i.e. the 720-wide SD modes.
+export function r210RowBytes(width: number): number {
+    return Math.ceil(width / 64) * 256
+}
+
+export function r210PaddedWidth(width: number): number {
+    return Math.ceil(width / 64) * 64
+}
+
 /**
  * 8-bit image buffer converters for output operations
  */
@@ -413,90 +435,65 @@ export class ImageBufferConverter10BitRGB {
         return (v8 << 2) & 0x3ff
     }
 
-    /*  convert from BGRA to 10-bit RGB (Blackmagic format, 30 bits per pixel packed in 32-bit words) */
-    static BGRAtoRGB(data: Buffer, { width, height }: Size, outputBuffer?: Buffer) {
-        // Blackmagic 10-bit RGB (r210): big-endian words
-        // Packed as [9:0]=B [19:10]=G [29:20]=R [31:30]=padding
-        const newData = getOutputBuffer(width * height * 4, outputBuffer)
+    // Packs one row at a time so each row starts on the SDK stride, padding the
+    // trailing columns with black. Layout is [9:0]=B [19:10]=G [29:20]=R [31:30]=unused.
+    private static packRows(data: Buffer, { width, height }: Size, outputBuffer: Buffer | undefined, sourceIsBgra: boolean, littleEndian: boolean) {
+        const paddedWidth = r210PaddedWidth(width)
+        const newData = getOutputBuffer(r210RowBytes(width) * height, outputBuffer)
         let outIndex = 0
 
-        for (let i = 0; i < data.length; i += 4) {
-            const B = this.to10BitFullRange(data[i])
-            const G = this.to10BitFullRange(data[i + 1])
-            const R = this.to10BitFullRange(data[i + 2])
+        for (let y = 0; y < height; y++) {
+            const rowStart = y * width * 4
+            for (let x = 0; x < paddedWidth; x++) {
+                let packed = 0
 
-            const packed = (B | (G << 10) | (R << 20)) >>> 0
-            newData.writeUInt32BE(packed, outIndex)
-            outIndex += 4
+                if (x < width) {
+                    const i = rowStart + x * 4
+                    const R = this.to10BitFullRange(sourceIsBgra ? data[i + 2] : data[i + 1])
+                    const G = this.to10BitFullRange(sourceIsBgra ? data[i + 1] : data[i + 2])
+                    const B = this.to10BitFullRange(sourceIsBgra ? data[i] : data[i + 3])
+                    packed = (B | (G << 10) | (R << 20)) >>> 0
+                }
+
+                if (littleEndian) newData.writeUInt32LE(packed, outIndex)
+                else newData.writeUInt32BE(packed, outIndex)
+                outIndex += 4
+            }
         }
 
         return newData
     }
 
-    /*  convert from ARGB to 10-bit RGB (Blackmagic format) */
-    static ARGBtoRGB(data: Buffer, { width, height }: Size, outputBuffer?: Buffer) {
-        const newData = getOutputBuffer(width * height * 4, outputBuffer)
-        let outIndex = 0
+    /*  convert from BGRA to 10-bit RGB (r210, big-endian) */
+    static BGRAtoRGB(data: Buffer, size: Size, outputBuffer?: Buffer) {
+        return this.packRows(data, size, outputBuffer, true, false)
+    }
 
-        for (let i = 0; i < data.length; i += 4) {
-            const R = this.to10BitFullRange(data[i + 1])
-            const G = this.to10BitFullRange(data[i + 2])
-            const B = this.to10BitFullRange(data[i + 3])
-
-            const packed = (B | (G << 10) | (R << 20)) >>> 0
-            newData.writeUInt32BE(packed, outIndex)
-            outIndex += 4
-        }
-
-        return newData
+    /*  convert from ARGB to 10-bit RGB (r210, big-endian) */
+    static ARGBtoRGB(data: Buffer, size: Size, outputBuffer?: Buffer) {
+        return this.packRows(data, size, outputBuffer, false, false)
     }
 
     /*  convert from BGRA to 10-bit RGBXLE (R10l, little-endian) */
-    static BGRAtoRGBXLE(data: Buffer, { width, height }: Size, outputBuffer?: Buffer) {
-        const newData = getOutputBuffer(width * height * 4, outputBuffer)
-        let outIndex = 0
-
-        for (let i = 0; i < data.length; i += 4) {
-            const B = this.to10BitFullRange(data[i])
-            const G = this.to10BitFullRange(data[i + 1])
-            const R = this.to10BitFullRange(data[i + 2])
-
-            const packed = (B | (G << 10) | (R << 20)) >>> 0
-            newData.writeUInt32LE(packed, outIndex)
-            outIndex += 4
-        }
-
-        return newData
+    static BGRAtoRGBXLE(data: Buffer, size: Size, outputBuffer?: Buffer) {
+        return this.packRows(data, size, outputBuffer, true, true)
     }
 
     /*  convert from ARGB to 10-bit RGBXLE (R10l, little-endian) */
-    static ARGBtoRGBXLE(data: Buffer, { width, height }: Size, outputBuffer?: Buffer) {
-        const newData = getOutputBuffer(width * height * 4, outputBuffer)
-        let outIndex = 0
-
-        for (let i = 0; i < data.length; i += 4) {
-            const R = this.to10BitFullRange(data[i + 1])
-            const G = this.to10BitFullRange(data[i + 2])
-            const B = this.to10BitFullRange(data[i + 3])
-
-            const packed = (B | (G << 10) | (R << 20)) >>> 0
-            newData.writeUInt32LE(packed, outIndex)
-            outIndex += 4
-        }
-
-        return newData
+    static ARGBtoRGBXLE(data: Buffer, size: Size, outputBuffer?: Buffer) {
+        return this.packRows(data, size, outputBuffer, false, true)
     }
 
     /*  convert from BGRA to 10-bit RGBX (R10b, big-endian) */
-    static BGRAtoRGBX(data: Buffer, { width, height }: Size, outputBuffer?: Buffer) {
+    static BGRAtoRGBX(data: Buffer, size: Size, outputBuffer?: Buffer) {
         // For 10-bit BE packing, RGB and RGBX share the same packed layout.
-        return this.BGRAtoRGB(data, { width, height }, outputBuffer)
+        return this.BGRAtoRGB(data, size, outputBuffer)
     }
 
     /*  convert from ARGB to 10-bit RGBX (R10b, big-endian) */
-    static ARGBtoRGBX(data: Buffer, { width, height }: Size, outputBuffer?: Buffer) {
+    static ARGBtoRGBX(data: Buffer, size: Size, outputBuffer?: Buffer) {
         // For 10-bit BE packing, RGB and RGBX share the same packed layout.
-        return this.ARGBtoRGB(data, { width, height }, outputBuffer)
+        return this.ARGBtoRGB(data, size, outputBuffer)
     }
 }
 
@@ -691,9 +688,8 @@ export class ImageBufferConverter10Bit {
         // v210 format: 16 bytes per 6 pixels (10-bit YUV422 packed into 32-bit words)
         // Each 128-bit block contains: U0 Y0 V0 Y1 U2 Y2 V2 Y3 U4 Y4 V4 Y5
         // Packed as: [V0:Y0:U0] [Y2:U2:Y1] [U4:Y3:V2] [Y5:V4:Y4] (little-endian 32-bit words)
-        // Groups are padded per row, so allocation must be based on rows (not total pixels).
-        const groupsPerRow = Math.ceil(width / 6)
-        const newData = getOutputBuffer(groupsPerRow * height * 16, outputBuffer)
+        const paddedWidth = v210PaddedWidth(width)
+        const newData = getOutputBuffer(v210RowBytes(width) * height, outputBuffer)
         let outIndex = 0
 
         const isBt601 = colorSpace === "bt601"
@@ -704,7 +700,7 @@ export class ImageBufferConverter10Bit {
         const vCoeff = isBt601 ? 730 : 650
 
         for (let y = 0; y < height; y++) {
-            for (let x = 0; x < width; x += 6) {
+            for (let x = 0; x < paddedWidth; x += 6) {
                 // Process 6 pixels at a time
                 const pixels: { y: number; u: number; v: number }[] = []
 
@@ -766,10 +762,8 @@ export class ImageBufferConverter10Bit {
 
     /*  convert from ARGB to v210 format (10-bit YUV422 packed) */
     static ARGBtoYUV(data: Buffer, { width, height }: Size, outputBuffer?: Buffer, colorSpace = "rec709") {
-        // v210 format: 16 bytes per 6 pixels
-        // Groups are padded per row, so allocation must be based on rows (not total pixels).
-        const groupsPerRow = Math.ceil(width / 6)
-        const newData = getOutputBuffer(groupsPerRow * height * 16, outputBuffer)
+        const paddedWidth = v210PaddedWidth(width)
+        const newData = getOutputBuffer(v210RowBytes(width) * height, outputBuffer)
         let outIndex = 0
 
         const isBt601 = colorSpace === "bt601"
@@ -780,7 +774,7 @@ export class ImageBufferConverter10Bit {
         const vCoeff = isBt601 ? 730 : 650
 
         for (let y = 0; y < height; y++) {
-            for (let x = 0; x < width; x += 6) {
+            for (let x = 0; x < paddedWidth; x += 6) {
                 // Process 6 pixels at a time
                 const pixels: { y: number; u: number; v: number }[] = []
 

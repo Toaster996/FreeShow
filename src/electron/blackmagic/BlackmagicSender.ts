@@ -5,7 +5,7 @@ import util from "../ndi/vingester-util"
 import { wait } from "../utils/helpers"
 import { BlackmagicManager } from "./BlackmagicManager"
 import { BufferManager } from "./BufferManager"
-import { ImageBufferConverter, ImageBufferConverter10Bit, ImageBufferConverter10BitRGB, ImageBufferConverter12BitRGB } from "./ImageBufferConverter"
+import { ImageBufferConverter, ImageBufferConverter10Bit, ImageBufferConverter10BitRGB, ImageBufferConverter12BitRGB, r210RowBytes, v210RowBytes } from "./ImageBufferConverter"
 import { getMacadam } from "./macadamLoader"
 
 const SEGFAULT_PRONE_DEVICES: Set<string> = new Set()
@@ -16,11 +16,14 @@ interface PlaybackData {
     pixelFormat: string
     displayMode: string
     colorSpace?: string
+    frameDuration: number
+    timeScale: number
     targetSize: Size
     expectedVideoFrameSize: number
     expectedAudioSampleCount: number
     lastVideoSizeWarningTime?: number
     lastAudioSizeWarningTime?: number
+    lastResyncLogTime?: number
     isStarted: boolean
     lastFrameTime?: number
     audioChannels?: number
@@ -264,6 +267,15 @@ export class BlackmagicSender {
                 const expectedVideoFrameSize = this.getExpectedVideoFrameSize(targetSize, pixelFormat)
                 const expectedAudioSampleCount = Math.round(48000 / BlackmagicSender.getAccurateFrameRate(displayModeName))
 
+                // Prefer the card's own reference clock over parsing the display mode name
+                let frameTiming = this.getFrameTiming(displayModeName)
+                try {
+                    const hw = playback.hardwareTime()
+                    if (hw?.timeScale && hw.ticksPerFrame) frameTiming = { frameDuration: hw.ticksPerFrame, timeScale: hw.timeScale }
+                } catch {
+                    // keep the parsed fallback
+                }
+
                 // Clear conversion buffer pool for this output to handle resolution changes
                 delete this.conversionBufferPools[outputId]
 
@@ -277,6 +289,8 @@ export class BlackmagicSender {
                     pixelFormat,
                     displayMode: displayModeName,
                     colorSpace,
+                    frameDuration: frameTiming.frameDuration,
+                    timeScale: frameTiming.timeScale,
                     targetSize,
                     expectedVideoFrameSize,
                     expectedAudioSampleCount,
@@ -396,17 +410,23 @@ export class BlackmagicSender {
         return this.resolveFrameRates(displayMode).accurate
     }
 
+    // DeckLink schedules in ticks of `timeScale`, one frame lasting `frameDuration` ticks
+    // (e.g. 1001/60000 for 59.94p, 1000/30000 for 30p). Used as a fallback when the hardware
+    // clock cannot be queried at init.
+    static getFrameTiming(displayMode: string): { frameDuration: number; timeScale: number } {
+        const { nominal, accurate } = this.resolveFrameRates(displayMode)
+        const isFractional = Math.abs(nominal - accurate) > 0.001
+        return { frameDuration: isFractional ? 1001 : 1000, timeScale: nominal * 1000 }
+    }
+
     // Calculate expected video frame size for validation
     static getExpectedVideoFrameSize(size: Size, pixelFormat: string): number {
         const { width, height } = size
 
         if (pixelFormat.includes("YUV")) {
-            // 10-bit YUV uses v210 format: 8/3 bytes per pixel (16 bytes per 6 pixels)
+            // v210: rows padded to 48-pixel / 128-byte blocks, matching the DeckLink SDK stride
             if (pixelFormat.includes("10")) {
-                // This converter packs/pads in 6-pixel groups per row.
-                // Each group occupies 16 bytes in v210.
-                const groupsPerRow = Math.ceil(width / 6)
-                return groupsPerRow * height * 16
+                return v210RowBytes(width) * height
             }
             // YUV420 planar: Y full res + U/V at quarter res
             if (pixelFormat.includes("420")) {
@@ -426,8 +446,8 @@ export class BlackmagicSender {
         }
 
         if (pixelFormat.includes("10-bit RGB") || pixelFormat.includes("10BitRGB")) {
-            // 10-bit RGB: 30 bits per pixel = 3.75 bytes per pixel (packed in 32-bit words = 4 bytes)
-            return width * height * 4
+            // r210: rows padded to 64-pixel / 256-byte blocks, matching the DeckLink SDK stride
+            return r210RowBytes(width) * height
         }
 
         if (pixelFormat.includes("ARGB") || pixelFormat.includes("BGRA")) {
@@ -510,9 +530,9 @@ export class BlackmagicSender {
 
         try {
             const bufferedFrames = data.playback.bufferedFrames()
-            // Keep buffer at 1 frame once started for lowest latency
-            // During startup, allow small buffer (max 3 frames) for smooth start
-            const maxBuffer = data.isStarted ? 1 : Math.min(3, data.targetBufferSize)
+            // Hold roughly targetBufferSize frames in flight so a main-thread stall (GC, IPC burst,
+            // a slow conversion) does not leave the hardware without a frame to display.
+            const maxBuffer = data.isStarted ? data.targetBufferSize : data.targetBufferSize + 1
             if (bufferedFrames > maxBuffer) return false
         } catch {
             return false
@@ -540,6 +560,37 @@ export class BlackmagicSender {
         // A UYVY buffer can't be cheaply resized here, so the render size must already equal the card mode.
         const target = this.getTargetDimensions(captureId)
         return !!target && target.width === size.width && target.height === size.height
+    }
+
+    // The scheduled-frame counter free-runs, so a producer stall leaves it behind the card's
+    // playhead and every subsequent frame is scheduled in the past (= permanent stutter).
+    // Re-base onto the current playhead when the lead leaves the sane range.
+    private static resyncStreamTime(data: PlaybackData) {
+        let streamTime: number
+        try {
+            const scheduled = data.playback.scheduledTime()
+            if (!scheduled || typeof scheduled.streamTime !== "number") return
+            streamTime = scheduled.streamTime
+        } catch {
+            return
+        }
+
+        // scheduledTime() truncates to int32, so it wraps after ~10h of playback
+        if (!Number.isFinite(streamTime) || streamTime < 0) return
+
+        const playhead = Math.floor(streamTime / data.frameDuration)
+        const lead = data.scheduledFrames - playhead
+        const minLead = 1
+        const maxLead = Math.max(4, data.targetBufferSize * 4)
+        if (lead >= minLead && lead <= maxLead) return
+
+        data.scheduledFrames = playhead + Math.max(1, Math.min(data.targetBufferSize, 3))
+
+        const now = Date.now()
+        if (now - (data.lastResyncLogTime || 0) > 5000) {
+            data.lastResyncLogTime = now
+            console.warn(`Blackmagic stream time resync: lead was ${lead} frames, re-based to ${data.scheduledFrames}`)
+        }
     }
 
     static scheduleFrame(outputId: string, videoFrame: Buffer, audioFrame: Buffer | null, framerate = 0, preConverted = false) {
@@ -612,8 +663,7 @@ export class BlackmagicSender {
                 try {
                     bufferedFrames = data.playback.bufferedFrames()
 
-                    // Keep buffer minimal once started to prevent accumulation
-                    const maxBuffer = data.isStarted ? Math.min(2, Math.max(1, Math.ceil(data.targetBufferSize / 4))) : data.targetBufferSize
+                    const maxBuffer = data.isStarted ? data.targetBufferSize : data.targetBufferSize + 1
                     if (bufferedFrames > maxBuffer) {
                         data.totalFramesDropped = (data.totalFramesDropped || 0) + 1
                         return // Buffer too full, skip frame
@@ -704,10 +754,10 @@ export class BlackmagicSender {
                         console.warn(`Audio buffer size mismatch: got ${audioData.length} bytes, expected ${expectedAudioSize} bytes (samples: ${expectedSampleCount}, channels: ${data.audioChannels})`)
                     }
 
-                    // Calculate stream time in milliseconds for this frame.
-                    // NOTE: `framerate` is frames-per-second, not milliseconds-per-frame.
-                    // Using FPS directly here causes slow playback (e.g. 60 -> 16.7fps timing).
-                    const currentTime = Math.round(data.scheduledFrames * frameDurationMs)
+                    // DeckLink schedules in ticks of data.timeScale, NOT milliseconds.
+                    // Frame n must land on n * frameDuration (1000 or 1001 ticks).
+                    if (data.isStarted) this.resyncStreamTime(data)
+                    const currentTime = data.scheduledFrames * data.frameDuration
 
                     // Calculate correct sample frame count based on actual frame rate
                     // For 48kHz audio: sampleFrameCount = 48000 / frameRate
@@ -730,15 +780,9 @@ export class BlackmagicSender {
                         // Assume scheduling was successful if no error was thrown
                         data.scheduledFrames++
 
-                        try {
-                            data.playback.hardwareTime()
-                            data.playback.scheduledTime()
-                        } catch {
-                            // Ignore timing errors
-                        }
-
-                        // Start playback if needed - use smaller buffer for faster start and lower latency
-                        if (!data.isStarted && bufferedFrames >= Math.min(2, data.targetBufferSize)) {
+                        // Preroll the target buffer depth before starting, so a main-thread stall
+                        // does not immediately starve the hardware.
+                        if (!data.isStarted && bufferedFrames + 1 >= data.targetBufferSize) {
                             try {
                                 console.log(`Starting BlackMagic playback with ${bufferedFrames} buffered frames`)
                                 data.playback.start({ startTime: 0 })

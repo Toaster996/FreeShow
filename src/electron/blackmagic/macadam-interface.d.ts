@@ -12,8 +12,8 @@ declare module 'macadam' {
     start(options: { startTime: number }): void;
     stop(): void;
     bufferedFrames(): number;
-    hardwareTime(): { hardwareTime: number } | null;
-    scheduledTime(): { streamTime: number } | null;
+    hardwareTime(): { hardwareTime: number; timeInFrame: number; ticksPerFrame: number; timeScale: number } | null;
+    scheduledTime(): { streamTime: number; playbackSpeed: number } | null;
     lastPlayedFrameTime?(): number;
     onFramePlayed?(callback: (frameInfo: { time: number }) => void): void;
   }
